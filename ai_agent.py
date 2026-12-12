@@ -555,6 +555,10 @@ Formatting rules:
                 )
                 candidate = strip_markdown_syntax(response.text or "")
                 if candidate:
+                    # Strip redundant echoed header if Gemini repeats our section title on line 1
+                    first_line, sep, rest = candidate.partition("\n")
+                    if first_line.strip().lower().startswith("how to improve cashflow"):
+                        candidate = rest.lstrip()
                     _record_working_model(model_name)
                     advice_text = candidate
                     break
