@@ -21,7 +21,11 @@ from telegram.ext import (
     filters,
 )
 
-from ai_agent import answer_audio_question, ask_financial_ai
+from ai_agent import (
+    answer_audio_question,
+    ask_financial_ai,
+    generate_monthly_cashflow_report,
+)
 from config import (
     ALLOWED_TELEGRAM_USER_IDS,
     EMAIL_SYNC_INTERVAL_SECONDS,
@@ -32,6 +36,7 @@ from config import (
 )
 from database import get_bot_state, init_db, run_read_only_sql, set_bot_state
 from gmail_sync import sync_from_gmail_imap
+from notification_parser import parse_and_ingest_mybca_notification
 from statement_parser import (
     detect_statement_mime_type,
     format_statement_sync_summary,
@@ -112,12 +117,13 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• _\"How much did I spend in Japan vs Indonesia in October?\"_\n"
         "• _\"+5,000,000 salary from company\"_ (logs incoming money)\n"
         "• _\"Categorize GOPAY TOPUP as Transportation & Travel\"_\n"
-        "• 📄 *Send a myBCA e-Statement PDF or receipt photo* to sync incoming transfers & exact FX rates!\n"
+        "• 📄 *Send a myBCA e-Statement PDF, Mutasi, or notification screenshot* to sync money-in, transfers, top-ups & exact FX rates!\n"
         "• 🎙 *Send a voice recording / audio note* to ask questions or log expenses hands-free!\n\n"
         "🛠 *Commands:*\n"
         "`/summary` — Current month spending & income summary\n"
+        "`/monthly` — Previous month cashflow report & next-month advice (or `/monthly YYYY-MM`)\n"
         "`/sync` — Pull BCA, PasporBCA & Google receipt emails from Gmail\n"
-        "`/shortcut` — iPhone Shortcuts quick automation setup\n"
+        "`/shortcut` — iPhone Shortcuts & myBCA notification webhook setup\n"
         "`/clear` — Reset chat memory"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
@@ -163,6 +169,36 @@ async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await edit_with_long_response(thinking_msg, update, answer)
     except Exception as e:
         await thinking_msg.edit_text(f"⚠️ Error: {e}")
+
+
+async def monthly_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Generates the previous month's (or specified YYYY-MM) cashflow summary & improvement report."""
+    if not is_authorized(update.effective_user.id):
+        return
+
+    now_wib = datetime.now(WIB_TZ)
+    prev_dt = now_wib.replace(day=1) - timedelta(days=1)
+    target_year, target_month = prev_dt.year, prev_dt.month
+
+    if context.args:
+        raw_arg = context.args[0].strip()
+        try:
+            parts = raw_arg.split("-")
+            if len(parts) == 2 and len(parts[0]) == 4:
+                y_val, m_val = int(parts[0]), int(parts[1])
+                if 2000 <= y_val <= 2100 and 1 <= m_val <= 12:
+                    target_year, target_month = y_val, m_val
+        except ValueError:
+            pass
+
+    month_label = datetime(target_year, target_month, 1).strftime("%B %Y")
+    thinking_msg = await update.message.reply_text(f"📊 Generating {month_label} cashflow report & advice...")
+    try:
+        report = await asyncio.to_thread(generate_monthly_cashflow_report, target_year, target_month)
+        await edit_with_long_response(thinking_msg, update, report)
+    except Exception as e:
+        logger.exception("Monthly report generation error")
+        await thinking_msg.edit_text(f"⚠️ Could not generate monthly report: {e}")
 
 
 async def sync_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -222,19 +258,25 @@ async def shortcut_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     base_url = WEBHOOK_URL or "https://your-render-service.onrender.com"
     endpoint = f"{base_url}/api/ask"
+    notif_endpoint = f"{base_url}/api/notification"
     msg = (
-        "📱 *iPhone Shortcuts Automation Setup*\n\n"
-        f"• URL: `{endpoint}`\n"
+        "📱 *Shortcuts & myBCA Notification Automation Setup*\n\n"
+        f"• Ask/Ingest URL: `{endpoint}`\n"
+        f"• Notification URL: `{notif_endpoint}`\n"
         "• Method: `POST`\n"
         f"• Header `Authorization`: `{token}`\n\n"
-        "1️⃣ *Ask AI (Voice / Text):*\n"
+        "1️⃣ *Ask AI (iPhone Voice / Text):*\n"
         "• Request Body: `JSON` (`question`: `Provided Input` / `Dictated Text`)\n"
         "• `Get Value` for `answer` -> `Show Result`\n\n"
-        "2️⃣ *1-Tap Screenshot Sync (Incoming Money / Mutasi):*\n"
-        "• Action 1: `Take Screenshot` (while viewing myBCA Uang Masuk / Mutasi)\n"
+        "2️⃣ *1-Tap Screenshot Sync (myBCA Notification Banner / Inbox / Mutasi):*\n"
+        "• Action 1: `Take Screenshot` (on Lock Screen myBCA alerts, myBCA Notifikasi inbox, or Mutasi)\n"
         "• Action 2: `Get Contents of URL` (`POST`, Header `Authorization`, Request Body: `File` -> `Screenshot`)\n"
         "• Action 3: `Get Value` for `answer` -> `Show Result`\n\n"
-        "💡 _Tip: Pair with Back Tap, Action Button, or Control Center!_"
+        "3️⃣ *Auto-Forward myBCA Push Notifications (Android MacroDroid / Tasker or Text):*\n"
+        f"• URL: `{notif_endpoint}` (`POST`, Header `Authorization`)\n"
+        "• JSON Body: `{\"title\": \"[not_title]\", \"text\": \"[notification]\"}`\n"
+        "• Automatically captures money-in, money-out, transfers & top-ups with Gmail dedup!\n\n"
+        "💡 _Tip: Pair with iPhone Back Tap / Action Button, or MacroDroid Notification Trigger on Android!_"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
 
@@ -325,6 +367,7 @@ def _webhook_secret() -> str:
 def _register_handlers(app_instance: Application) -> None:
     app_instance.add_handler(CommandHandler("start", start_cmd))
     app_instance.add_handler(CommandHandler("summary", summary_cmd))
+    app_instance.add_handler(CommandHandler("monthly", monthly_cmd))
     app_instance.add_handler(CommandHandler("sync", sync_cmd))
     app_instance.add_handler(CommandHandler("shortcut", shortcut_cmd))
     app_instance.add_handler(CommandHandler("clear", clear_cmd))
@@ -334,13 +377,14 @@ def _register_handlers(app_instance: Application) -> None:
 
 
 WIB_TZ = timezone(timedelta(hours=7))
-MONTHLY_REMINDER_STATE_KEY = "monthly_statement_reminder_last_sent"
+MONTHLY_REMINDER_STATE_KEY = "monthly_cashflow_report_last_sent"
 
 
-async def maybe_send_monthly_statement_reminder(now_wib: datetime | None = None) -> bool:
+async def maybe_send_monthly_cashflow_report(now_wib: datetime | None = None) -> bool:
     """
-    Sends a once-per-month Telegram reminder on the 1st day of the month (>= 09:00 WIB)
-    prompting the user to download the previous month's myBCA e-Statement PDF and upload it.
+    Sends a once-per-month Telegram cashflow summary & improvement report on the 1st day
+    of each month (>= 09:00 WIB) covering the previous month's Money In, Money Out, categories,
+    and AI coaching for the upcoming month (with a note about the Rp 20,000 monthly admin fee).
     Persists the sent YYYY-MM month in `bot_state` so Render restarts never duplicate alerts.
     """
     if not telegram_app or not ALLOWED_TELEGRAM_USER_IDS:
@@ -355,28 +399,36 @@ async def maybe_send_monthly_statement_reminder(now_wib: datetime | None = None)
     if last_sent == current_ym:
         return False
 
-    prev_month_label = (current.replace(day=1) - timedelta(days=1)).strftime("%B %Y")
-    reminder_text = (
-        f"📅 *Monthly e-Statement Reminder*\n\n"
-        f"Happy 1st of the month! Your *{prev_month_label}* myBCA e-Statement PDF is ready.\n\n"
-        f"*Quick steps:*\n"
-        f"1. Open *myBCA* → *e-Statement* → download *{prev_month_label}* PDF.\n"
-        f"2. Send the PDF directly into this chat.\n\n"
-        f"I'll automatically skip transactions already synced from Gmail, add any missing incoming (`CR`) transfers or silent bank fees, and reconcile overseas (`JPY`) FX rates."
+    prev_dt = current.replace(day=1) - timedelta(days=1)
+    report_text = await asyncio.to_thread(
+        generate_monthly_cashflow_report,
+        prev_dt.year,
+        prev_dt.month,
     )
+    chunks = split_telegram_text(report_text)
 
     sent_any = False
     for uid in ALLOWED_TELEGRAM_USER_IDS:
         try:
-            await telegram_app.bot.send_message(chat_id=uid, text=reminder_text, parse_mode="Markdown")
+            for chunk in chunks:
+                await telegram_app.bot.send_message(chat_id=uid, text=chunk)
             sent_any = True
         except Exception as e:
-            logger.warning("Failed sending monthly reminder to user %s: %s", uid, e)
+            logger.warning("Failed sending monthly cashflow report to user %s: %s", uid, e)
 
     if sent_any:
         await asyncio.to_thread(set_bot_state, MONTHLY_REMINDER_STATE_KEY, current_ym)
-        logger.info("Sent monthly e-Statement reminder for %s (%s)", prev_month_label, current_ym)
+        logger.info(
+            "Sent monthly cashflow report for %s-%02d (%s)",
+            prev_dt.year,
+            prev_dt.month,
+            current_ym,
+        )
     return sent_any
+
+
+# Backward-compatible alias
+maybe_send_monthly_statement_reminder = maybe_send_monthly_cashflow_report
 
 
 async def periodic_gmail_sync_task() -> None:
@@ -400,16 +452,24 @@ async def periodic_gmail_sync_task() -> None:
                 logger.warning("Background Gmail sync warning: %s", e)
             is_first_run = False
 
+        if telegram_app and not TELEGRAM_READY.is_set():
+            try:
+                await asyncio.wait_for(TELEGRAM_READY.wait(), timeout=20.0)
+            except asyncio.TimeoutError:
+                pass
+
         try:
-            await maybe_send_monthly_statement_reminder()
+            await maybe_send_monthly_cashflow_report()
         except Exception as e:
-            logger.warning("Monthly statement reminder check warning: %s", e)
+            logger.warning("Monthly cashflow report check warning: %s", e)
 
         await asyncio.sleep(EMAIL_SYNC_INTERVAL_SECONDS)
 
 
 telegram_app: Application | None = None
 bg_sync_task: asyncio.Task | None = None
+tg_boot_task: asyncio.Task | None = None
+TELEGRAM_READY = asyncio.Event()
 PENDING_WEBHOOK_TASKS: Set[asyncio.Task] = set()
 
 
@@ -421,10 +481,53 @@ async def _process_webhook_update(update: Update) -> None:
         logger.exception("Error processing Telegram webhook update")
 
 
+async def _init_telegram_app_resilient(app_instance: Application, webhook_url: str) -> None:
+    """Initializes Telegram in the background with retries so cold starts never block Render wake-up."""
+    global TELEGRAM_READY
+    for attempt in range(1, 6):
+        try:
+            await app_instance.initialize()
+            await app_instance.start()
+            if webhook_url:
+                webhook_target = f"{webhook_url}/telegram-webhook"
+                await app_instance.bot.set_webhook(
+                    url=webhook_target,
+                    secret_token=_webhook_secret(),
+                    drop_pending_updates=False,
+                    read_timeout=20.0,
+                    connect_timeout=15.0,
+                )
+                logger.info("Telegram bot started in WEBHOOK mode: %s", webhook_target)
+            else:
+                await app_instance.bot.delete_webhook(drop_pending_updates=False)
+                await app_instance.updater.start_polling(drop_pending_updates=True)
+                logger.info("Telegram bot started in POLLING mode.")
+            TELEGRAM_READY.set()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            wait_s = min(30.0, 2.0 * attempt)
+            logger.warning(
+                "Telegram startup attempt %d/5 failed (%s); retrying in %.0fs",
+                attempt,
+                e,
+                wait_s,
+            )
+            await asyncio.sleep(wait_s)
+    logger.error("Telegram bot failed to initialize after 5 attempts; web server remains healthy.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global telegram_app, bg_sync_task
-    init_db()
+    global telegram_app, bg_sync_task, tg_boot_task
+    TELEGRAM_READY.clear()
+
+    # Never let a transient Supabase blip abort container startup on Render wake-up.
+    try:
+        await asyncio.to_thread(init_db)
+    except Exception as e:
+        logger.warning("Startup init_db warning (will retry on first request): %s", e)
 
     if TELEGRAM_BOT_TOKEN:
         # PTB defaults to 5s read/connect timeouts, which are too short for downloading voice/audio/PDF
@@ -446,24 +549,10 @@ async def lifespan(app: FastAPI):
         if WEBHOOK_URL:
             # Webhook mode for Render / cloud hosting: wakes sleeping free-tier containers and avoids polling conflicts
             telegram_app = builder.updater(None).build()
-            _register_handlers(telegram_app)
-            await telegram_app.initialize()
-            await telegram_app.start()
-            webhook_target = f"{WEBHOOK_URL}/telegram-webhook"
-            await telegram_app.bot.set_webhook(
-                url=webhook_target,
-                secret_token=_webhook_secret(),
-                drop_pending_updates=False,
-            )
-            logger.info("Telegram bot started in WEBHOOK mode: %s", webhook_target)
         else:
             telegram_app = builder.build()
-            _register_handlers(telegram_app)
-            await telegram_app.initialize()
-            await telegram_app.start()
-            await telegram_app.bot.delete_webhook(drop_pending_updates=False)
-            await telegram_app.updater.start_polling(drop_pending_updates=True)
-            logger.info("Telegram bot started in POLLING mode.")
+        _register_handlers(telegram_app)
+        tg_boot_task = asyncio.create_task(_init_telegram_app_resilient(telegram_app, WEBHOOK_URL))
     else:
         logger.warning("TELEGRAM_BOT_TOKEN not set yet. Running web server only.")
 
@@ -471,19 +560,25 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    if bg_sync_task:
-        bg_sync_task.cancel()
-        try:
-            await bg_sync_task
-        except asyncio.CancelledError:
-            pass
+    for task in (tg_boot_task, bg_sync_task):
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
     if PENDING_WEBHOOK_TASKS:
         await asyncio.wait(list(PENDING_WEBHOOK_TASKS), timeout=20.0)
     if telegram_app:
-        if telegram_app.updater and telegram_app.updater.running:
-            await telegram_app.updater.stop()
-        await telegram_app.stop()
-        await telegram_app.shutdown()
+        try:
+            if telegram_app.updater and telegram_app.updater.running:
+                await telegram_app.updater.stop()
+            if telegram_app.running:
+                await telegram_app.stop()
+            if TELEGRAM_READY.is_set():
+                await telegram_app.shutdown()
+        except Exception as e:
+            logger.warning("Telegram shutdown warning: %s", e)
 
 
 app = FastAPI(title="myBCA & PasporBCA Financial AI Bot", lifespan=lifespan)
@@ -500,6 +595,12 @@ async def telegram_webhook(request: Request):
         if not hmac.compare_digest(header_secret, expected_secret):
             raise HTTPException(status_code=403, detail="Invalid webhook secret.")
 
+    if not TELEGRAM_READY.is_set():
+        try:
+            await asyncio.wait_for(TELEGRAM_READY.wait(), timeout=15.0)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail="Telegram bot is still initializing.")
+
     payload = await request.json()
     update = Update.de_json(payload, telegram_app.bot)
     if update is not None:
@@ -514,6 +615,95 @@ def _extract_bearer_token(request: Request) -> str:
     if auth_header.lower().startswith("bearer "):
         return auth_header[7:].strip()
     return auth_header or request.headers.get("X-Api-Key", "").strip()
+
+
+def _format_notification_reply(result: Dict[str, object]) -> str:
+    if result.get("ignored"):
+        return "Ignored non-transaction notification."
+    inserted = int(result.get("inserted") or 0)
+    skipped = int(result.get("skipped_duplicates") or 0)
+    if inserted == 0:
+        return f"Already recorded (skipped {skipped} duplicate notification)."
+    items = result.get("inserted_items") or []
+    lines = [f"🔔 Synced {inserted} transaction(s) from myBCA Notification:"]
+    for tx in items[:6]:
+        sign = "+" if tx.get("direction") == "IN" else "-"
+        tag = "IN" if tx.get("direction") == "IN" else "OUT"
+        party = tx.get("merchant_or_party", "Unknown")
+        cat = tx.get("category", "Miscellaneous")
+        amt = float(tx.get("amount_idr") or 0.0)
+        lines.append(f"• [{tag}] {party} ({cat}): {sign}IDR {amt:,.0f}")
+    return "\n".join(lines)
+
+
+async def _handle_notification_ingest(text: str, title: str = "") -> Dict[str, object]:
+    result = await asyncio.to_thread(parse_and_ingest_mybca_notification, text, title)
+    answer = _format_notification_reply(result)
+    if result.get("inserted", 0) > 0 and telegram_app and TELEGRAM_READY.is_set() and ALLOWED_TELEGRAM_USER_IDS:
+        try:
+            await telegram_app.bot.send_message(chat_id=ALLOWED_TELEGRAM_USER_IDS[0], text=answer)
+        except Exception as notify_err:
+            logger.warning("Optional Telegram notification confirmation skipped: %s", notify_err)
+    return {
+        "ok": True,
+        "action": "notification",
+        "ignored": bool(result.get("ignored")),
+        "result": result,
+        "answer": answer,
+    }
+
+
+@app.post("/api/notification")
+async def api_notification(request: Request):
+    """
+    Authenticated webhook for real-time myBCA push notification text (MacroDroid / Tasker / Shortcuts).
+    Accepts JSON (`{"title": "...", "text": "..."}` or `body`/`message`/`notification`) or `text/plain`.
+    """
+    expected_token = _shortcut_api_token()
+    if not expected_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Notification API is disabled until SHORTCUT_API_TOKEN or ALLOWED_TELEGRAM_USER_IDS is configured.",
+        )
+
+    provided_token = _extract_bearer_token(request)
+    if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+        raise HTTPException(status_code=401, detail="Invalid or missing API token.")
+
+    content_type = (request.headers.get("Content-Type") or "application/json").split(";")[0].strip().lower()
+    title = ""
+    text = ""
+    if content_type == "text/plain":
+        text = (await request.body()).decode("utf-8", errors="replace").strip()
+    else:
+        try:
+            payload = await request.json()
+        except Exception:
+            raw_txt = (await request.body()).decode("utf-8", errors="replace").strip()
+            if not raw_txt:
+                raise HTTPException(status_code=400, detail="Expected JSON or plain-text notification body.")
+            text = raw_txt
+            payload = None
+        if isinstance(payload, dict):
+            title = str(payload.get("title") or payload.get("app") or "").strip()
+            text = str(
+                payload.get("text")
+                or payload.get("body")
+                or payload.get("notification")
+                or payload.get("message")
+                or ""
+            ).strip()
+        elif payload is not None:
+            raise HTTPException(status_code=400, detail="JSON body must be an object.")
+
+    if not text and not title:
+        raise HTTPException(status_code=400, detail="Missing notification text.")
+
+    try:
+        return await _handle_notification_ingest(text, title=title)
+    except Exception as e:
+        logger.exception("Notification ingest error")
+        return {"ok": False, "error": str(e), "answer": f"⚠️ Could not process notification: {e}"}
 
 
 @app.post("/api/ask")
@@ -605,6 +795,20 @@ async def api_ask(request: Request):
     history_key = f"shortcut:{raw_session}"
     action = str(payload.get("action") or "").strip().lower()
     question = str(payload.get("question") or "").strip()
+    notif_text = str(
+        payload.get("notification")
+        or (payload.get("text") if action == "notification" else "")
+        or (payload.get("body") if action == "notification" else "")
+        or ""
+    ).strip()
+
+    if action == "notification" or notif_text:
+        notif_title = str(payload.get("title") or payload.get("app") or "").strip()
+        try:
+            return await _handle_notification_ingest(notif_text, title=notif_title)
+        except Exception as e:
+            logger.exception("Shortcut notification ingest error")
+            return {"ok": False, "error": str(e), "answer": f"⚠️ Could not process notification: {e}"}
 
     if action == "sync" or question.lower() == "/sync":
         try:
@@ -632,8 +836,8 @@ async def api_ask(request: Request):
         return {"ok": False, "question": question, "error": str(e), "answer": f"⚠️ Temporary AI error: {e}"}
 
 
-@app.get("/")
-@app.get("/health")
+@app.api_route("/", methods=["GET", "HEAD"])
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     """Health check endpoint for Render / UptimeRobot (also keeps Supabase active)."""
     mode = "webhook" if WEBHOOK_URL else ("polling" if TELEGRAM_BOT_TOKEN else "web_only")

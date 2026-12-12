@@ -5,7 +5,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Set
 
 from config import GMAIL_ADDRESS, GMAIL_APP_PASSWORD
-from database import get_known_email_message_ids, init_db, upsert_transactions_batch
+from database import get_known_email_message_ids, init_db, reconcile_and_upsert_email_transactions
 from email_parser import parse_bca_email
 
 
@@ -239,7 +239,7 @@ def sync_from_gmail_imap(max_messages_per_sender: Optional[int] = None) -> Dict[
             pass
 
     if parsed_txs:
-        batch_stats = upsert_transactions_batch(parsed_txs)
+        batch_stats = reconcile_and_upsert_email_transactions(parsed_txs)
         stats["inserted"] += batch_stats["inserted"]
         stats["skipped_duplicates"] += batch_stats["skipped_duplicates"]
 

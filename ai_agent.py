@@ -22,6 +22,7 @@ import database
 from database import (
     IS_POSTGRES,
     fetch_financial_snapshot,
+    fetch_monthly_report_data,
     get_db_mutation_version,
     init_db,
     run_read_only_sql,
@@ -432,3 +433,152 @@ Core Guidelines:
         f"⚠️ All configured Gemini free-tier models are currently rate-limited or unavailable.\n"
         f"Last error: {last_err}"
     )
+
+
+def format_monthly_summary_block(data: Dict[str, Any]) -> str:
+    """Formats deterministic, SQL-grounded monthly totals, categories, and top merchants."""
+    month_label = data["month_label"]
+    total_in = float(data["total_in_idr"])
+    total_out = float(data["total_out_idr"])
+    net = float(data["net_cashflow_idr"])
+    net_sign = "+" if net >= 0 else "-"
+
+    lines = [
+        f"📊 Monthly Cashflow Report: {month_label}",
+        "",
+        "Cashflow Overview",
+        f"• Money In: +IDR {total_in:,.0f} ({data['in_count']} tx)",
+        f"• Money Out: -IDR {total_out:,.0f} ({data['out_count']} tx)",
+        f"• Net Cashflow: {net_sign}IDR {abs(net):,.0f}",
+    ]
+    if data.get("savings_rate_pct") is not None:
+        lines.append(f"• Savings Rate: {data['savings_rate_pct']:.1f}%")
+
+    prev_out = float(data.get("prev_out_idr") or 0.0)
+    prev_in = float(data.get("prev_in_idr") or 0.0)
+    if prev_out > 0 or prev_in > 0:
+        out_diff = total_out - prev_out
+        out_arrow = "+" if out_diff >= 0 else "-"
+        pct_str = f" ({abs(out_diff) / prev_out * 100:.1f}%)" if prev_out > 0 else ""
+        lines.append(
+            f"• vs. {data['prev_month_label']} Spend: {out_arrow}IDR {abs(out_diff):,.0f}{pct_str}"
+        )
+
+    out_cats = data.get("out_by_category") or []
+    if out_cats:
+        lines.append("")
+        lines.append("Spending by Category")
+        for row in out_cats[:8]:
+            amt = float(row.get("total_idr") or 0.0)
+            share = (amt / total_out * 100.0) if total_out > 0 else 0.0
+            lines.append(
+                f"• {row['category']}: IDR {amt:,.0f} ({int(row['tx_count'])} tx, {share:.1f}%)"
+            )
+
+    in_sources = data.get("in_by_source") or []
+    if in_sources:
+        lines.append("")
+        lines.append("Top Money-In Sources")
+        for row in in_sources[:5]:
+            amt = float(row.get("total_idr") or 0.0)
+            lines.append(
+                f"• {row['merchant_or_party']}: +IDR {amt:,.0f} ({int(row['tx_count'])} tx)"
+            )
+
+    overseas = [
+        r for r in (data.get("by_country_currency") or [])
+        if str(r.get("currency") or "IDR").upper() != "IDR"
+    ]
+    if overseas:
+        lines.append("")
+        lines.append("Foreign Currency Activity")
+        for row in overseas[:5]:
+            orig = float(row.get("total_orig") or 0.0)
+            idr = float(row.get("total_idr") or 0.0)
+            lines.append(
+                f"• {row['country']} ({row['direction']}): {row['currency']} {orig:,.2f} (~IDR {idr:,.0f}, {int(row['tx_count'])} tx)"
+            )
+
+    return "\n".join(lines)
+
+
+def generate_monthly_cashflow_report(year: int, month: int) -> str:
+    """
+    Generates a full monthly cashflow report for `(year, month)`:
+    1. Exact SQL-grounded totals (Money In, Money Out, Net Cashflow, categories, top sources).
+    2. Gemini-generated actionable recommendations to improve next month's cashflow.
+    3. Concise reminder about the Rp 20,000 monthly admin fee / optional e-Statement PDF.
+    """
+    init_db()
+    data = fetch_monthly_report_data(year, month)
+    next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    next_month_label = datetime(next_year, next_month, 1).strftime("%B %Y")
+
+    if data["total_tx"] == 0:
+        return (
+            f"📊 Monthly Cashflow Report: {data['month_label']}\n\n"
+            f"No transactions were recorded in the database for {data['month_label']}.\n"
+            f"Send /sync to pull Gmail receipts, forward myBCA notifications, or upload your "
+            f"{data['month_label']} myBCA e-Statement PDF to populate the month."
+        )
+
+    summary_block = format_monthly_summary_block(data)
+
+    advice_text = ""
+    if GEMINI_API_KEY:
+        prompt = f"""
+You are a concise, practical personal finance advisor analyzing {data['month_label']} bank data to help the user improve cashflow (money-in and money-out) for {next_month_label}.
+
+Exact SQL Data for {data['month_label']} (do NOT invent any numbers or merchants outside this JSON):
+{json.dumps(data, default=str)}
+
+Write ONLY the "How to Improve Cashflow for {next_month_label}" section (do NOT repeat the full summary header/table already shown above):
+1. Identify the top 2-3 spending leaks, frequent habits, or recurring charges citing exact merchant names, transaction counts, and IDR/JPY amounts from the JSON.
+2. Comment briefly on the Money-In vs. Money-Out balance (and month-over-month trend if prior-month data is non-zero). If Money-In is 0 or much lower than Money-Out, note whether incoming transfers may still need syncing or suggest a realistic monthly savings/budget cap.
+3. Give 3 concrete, quantified action items for {next_month_label} with estimated IDR savings or target caps.
+
+Formatting rules:
+- Output clean PLAIN TEXT only. Do NOT use Markdown (`**`, `*`, `#`, backticks, or em dashes).
+- Use `•` bullets and short, direct human-readable sentences.
+- Keep this advice section under 1,600 characters.
+"""
+        client = _get_genai_client(timeout_ms=15000)
+        for model_name in _model_candidates():
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        thinking_config=build_thinking_config(model_name),
+                        temperature=0.2,
+                    ),
+                )
+                candidate = strip_markdown_syntax(response.text or "")
+                if candidate:
+                    _record_working_model(model_name)
+                    advice_text = candidate
+                    break
+            except Exception as e:
+                if _is_retryable_model_error(e):
+                    logger.warning("Monthly report model %s failed (%s); falling back", model_name, type(e).__name__)
+                    continue
+                logger.warning("Monthly report AI generation error: %s", e)
+                break
+
+    sections = [summary_block]
+    if advice_text:
+        sections.append(f"💡 How to Improve Cashflow for {next_month_label}\n{advice_text}")
+    else:
+        sections.append(
+            f"💡 Cashflow Advice for {next_month_label}\n"
+            f"• AI advice is temporarily unavailable due to free-tier rate limits. Run /monthly anytime to regenerate coaching."
+        )
+
+    if not data.get("has_admin_fee"):
+        sections.append(
+            f"ℹ️ Note: BCA's monthly admin fee (Rp 20,000) is not sent via myBCA or Gmail notifications, "
+            f"so it is excluded above. Optionally upload your {data['month_label']} myBCA e-Statement PDF "
+            f"if you want to log the admin fee and finalize any overseas FX settlements."
+        )
+
+    return "\n\n".join(sections)

@@ -590,6 +590,119 @@ def reconcile_and_upsert_statement_transactions(txs: List[Dict[str, Any]]) -> Di
     }
 
 
+def reconcile_and_upsert_email_transactions(txs: List[Dict[str, Any]]) -> Dict[str, int]:
+    """
+    Reconciles newly parsed Gmail transactions against existing non-email rows
+    (such as real-time myBCA push notifications or screenshot uploads) before batch-inserting.
+    When an email matches an existing notification/screenshot row (same day, direction, amount),
+    the existing row is enriched with `email_message_id` and `reference_no` instead of inserting
+    a duplicate, keeping Gmail header-prefiltering and total balances 100% accurate.
+    """
+    if not txs:
+        return {"inserted": 0, "skipped_duplicates": 0}
+
+    init_db()
+    valid_days = [d for d in (_parse_day(str(t.get("tx_date", ""))) for t in txs) if d is not None]
+    if valid_days:
+        start_ts = (min(valid_days) - timedelta(days=3)).strftime("%Y-%m-%d") + " 00:00:00"
+        end_ts = (max(valid_days) + timedelta(days=3)).strftime("%Y-%m-%d") + " 23:59:59"
+    else:
+        start_ts = "1970-01-01 00:00:00"
+        end_ts = "9999-12-31 23:59:59"
+
+    enriched_count = 0
+    to_insert: List[Dict[str, Any]] = []
+
+    with get_connection() as conn:
+        cur = conn.cursor()
+        # Only match against non-email rows (email_message_id IS NULL) so Gmail emails with distinct
+        # Message-IDs never falsely collapse two identical same-day Gmail transactions.
+        if IS_POSTGRES:
+            cur.execute(
+                """
+                SELECT id, tx_date, direction, currency, amount_original, amount_idr, merchant_or_party, remarks
+                FROM transactions
+                WHERE email_message_id IS NULL AND tx_date >= %s AND tx_date <= %s;
+                """,
+                (start_ts, end_ts),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT id, tx_date, direction, currency, amount_original, amount_idr, merchant_or_party, remarks
+                FROM transactions
+                WHERE email_message_id IS NULL AND tx_date >= ? AND tx_date <= ?;
+                """,
+                (start_ts, end_ts),
+            )
+        rows = cur.fetchall()
+        non_email_pool: List[Dict[str, Any]] = []
+        for r in rows:
+            tx_date_val = str(_extract_col(r, 1, "tx_date") or "")
+            tx_day = tx_date_val[:10]
+            merchant_val = str(_extract_col(r, 6, "merchant_or_party") or "")
+            remarks_val = str(_extract_col(r, 7, "remarks") or "")
+            non_email_pool.append({
+                "id": _extract_col(r, 0, "id"),
+                "tx_day": tx_day,
+                "day_dt": _parse_day(tx_day),
+                "direction": str(_extract_col(r, 2, "direction") or "OUT").upper(),
+                "currency": str(_extract_col(r, 3, "currency") or "IDR").upper(),
+                "amount_original": float(_extract_col(r, 4, "amount_original") or 0.0),
+                "amount_idr": float(_extract_col(r, 5, "amount_idr") or 0.0),
+                "merchant_or_party": merchant_val,
+                "tokens": _merchant_tokens(f"{merchant_val} {remarks_val}"),
+                "consumed": False,
+            })
+
+        enrich_updates: List[Tuple[Any, ...]] = []
+        for tx in txs:
+            matched = _find_matching_existing_tx(tx, non_email_pool) if non_email_pool else None
+            if matched is not None:
+                matched["consumed"] = True
+                enriched_count += 1
+                new_merchant = matched["merchant_or_party"]
+                if not new_merchant or new_merchant.strip().lower() in ("unknown", "mybca", "bca"):
+                    new_merchant = tx.get("merchant_or_party") or new_merchant
+                enrich_updates.append((
+                    tx.get("email_message_id"),
+                    tx.get("reference_no"),
+                    new_merchant,
+                    matched["id"],
+                ))
+            else:
+                to_insert.append(tx)
+
+        if enrich_updates:
+            upd_sql = (
+                """
+                UPDATE transactions
+                SET email_message_id = COALESCE(email_message_id, %s),
+                    reference_no = COALESCE(reference_no, %s),
+                    merchant_or_party = %s
+                WHERE id = %s;
+                """
+                if IS_POSTGRES
+                else """
+                UPDATE transactions
+                SET email_message_id = COALESCE(email_message_id, ?),
+                    reference_no = COALESCE(reference_no, ?),
+                    merchant_or_party = ?
+                WHERE id = ?;
+                """
+            )
+            for params in enrich_updates:
+                cur.execute(upd_sql, params)
+            global _DB_MUTATION_VERSION
+            _DB_MUTATION_VERSION += 1
+
+    batch_res = upsert_transactions_batch(to_insert) if to_insert else {"inserted": 0, "skipped_duplicates": 0}
+    return {
+        "inserted": batch_res["inserted"],
+        "skipped_duplicates": batch_res["skipped_duplicates"] + enriched_count,
+    }
+
+
 def upsert_transaction(tx: Dict[str, Any]) -> bool:
     """
     Inserts a transaction if not already present.
@@ -722,6 +835,202 @@ def _build_snapshot_from_cursor(cur: Any) -> Dict[str, Any]:
         "category_totals": category_totals,
         "merchant_breakdown": merchant_breakdown,
         "recent_tx": recent_tx,
+    }
+
+
+def fetch_monthly_report_data(year: int, month: int) -> Dict[str, Any]:
+    """
+    Fetches comprehensive, SQL-grounded transaction aggregates for a specific calendar month
+    (plus prior-month totals for MoM comparison) in a single database connection.
+    """
+    target_month = f"{year:04d}-{month:02d}"
+    prev_year, prev_month_num = (year - 1, 12) if month == 1 else (year, month - 1)
+    prev_month = f"{prev_year:04d}-{prev_month_num:02d}"
+    month_label = datetime(year, month, 1).strftime("%B %Y")
+    prev_month_label = datetime(prev_year, prev_month_num, 1).strftime("%B %Y")
+
+    def _run_param_query(cur: Any, sql_pg: str, sql_sq: str, params: Tuple[Any, ...]) -> List[Dict[str, Any]]:
+        cur.execute(sql_pg if IS_POSTGRES else sql_sq, params)
+        rows = cur.fetchall()
+        if not rows:
+            return []
+        if isinstance(rows[0], dict):
+            return list(rows)
+        cols = [col[0] for col in cur.description] if cur.description else []
+        return [dict(zip(cols, row)) for row in rows]
+
+    with get_connection() as conn:
+        cur = conn.cursor(row_factory=dict_row) if IS_POSTGRES else conn.cursor()
+        try:
+            dir_totals = _run_param_query(
+                cur,
+                """
+                SELECT tx_month, direction, COUNT(*) AS tx_count, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month IN (%s, %s)
+                GROUP BY tx_month, direction;
+                """,
+                """
+                SELECT tx_month, direction, COUNT(*) AS tx_count, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month IN (?, ?)
+                GROUP BY tx_month, direction;
+                """,
+                (target_month, prev_month),
+            )
+            out_by_category = _run_param_query(
+                cur,
+                """
+                SELECT category, COUNT(*) AS tx_count, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = %s AND direction = 'OUT'
+                GROUP BY category
+                ORDER BY total_idr DESC;
+                """,
+                """
+                SELECT category, COUNT(*) AS tx_count, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = ? AND direction = 'OUT'
+                GROUP BY category
+                ORDER BY total_idr DESC;
+                """,
+                (target_month,),
+            )
+            in_by_source = _run_param_query(
+                cur,
+                """
+                SELECT merchant_or_party, tx_type, COUNT(*) AS tx_count, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = %s AND direction = 'IN'
+                GROUP BY merchant_or_party, tx_type
+                ORDER BY total_idr DESC
+                LIMIT 15;
+                """,
+                """
+                SELECT merchant_or_party, tx_type, COUNT(*) AS tx_count, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = ? AND direction = 'IN'
+                GROUP BY merchant_or_party, tx_type
+                ORDER BY total_idr DESC
+                LIMIT 15;
+                """,
+                (target_month,),
+            )
+            by_country_currency = _run_param_query(
+                cur,
+                """
+                SELECT direction, country, currency, COUNT(*) AS tx_count,
+                       SUM(amount_original) AS total_orig, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = %s
+                GROUP BY direction, country, currency
+                ORDER BY direction, total_idr DESC;
+                """,
+                """
+                SELECT direction, country, currency, COUNT(*) AS tx_count,
+                       SUM(amount_original) AS total_orig, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = ?
+                GROUP BY direction, country, currency
+                ORDER BY direction, total_idr DESC;
+                """,
+                (target_month,),
+            )
+            top_merchants = _run_param_query(
+                cur,
+                """
+                SELECT merchant_or_party, category, country, currency, COUNT(*) AS tx_count,
+                       SUM(amount_original) AS total_orig, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = %s AND direction = 'OUT'
+                GROUP BY merchant_or_party, category, country, currency
+                ORDER BY total_idr DESC
+                LIMIT 15;
+                """,
+                """
+                SELECT merchant_or_party, category, country, currency, COUNT(*) AS tx_count,
+                       SUM(amount_original) AS total_orig, ROUND(SUM(amount_idr)) AS total_idr
+                FROM transactions
+                WHERE tx_month = ? AND direction = 'OUT'
+                GROUP BY merchant_or_party, category, country, currency
+                ORDER BY total_idr DESC
+                LIMIT 15;
+                """,
+                (target_month,),
+            )
+            source_channels = _run_param_query(
+                cur,
+                """
+                SELECT source_channel, COUNT(*) AS tx_count
+                FROM transactions
+                WHERE tx_month = %s
+                GROUP BY source_channel
+                ORDER BY tx_count DESC;
+                """,
+                """
+                SELECT source_channel, COUNT(*) AS tx_count
+                FROM transactions
+                WHERE tx_month = ?
+                GROUP BY source_channel
+                ORDER BY tx_count DESC;
+                """,
+                (target_month,),
+            )
+        finally:
+            if IS_POSTGRES:
+                cur.close()
+
+    total_in = 0.0
+    in_count = 0
+    total_out = 0.0
+    out_count = 0
+    prev_in = 0.0
+    prev_out = 0.0
+    for row in dir_totals:
+        ym = str(row.get("tx_month") or "")
+        direction = str(row.get("direction") or "").upper()
+        amt = float(row.get("total_idr") or 0.0)
+        cnt = int(row.get("tx_count") or 0)
+        if ym == target_month:
+            if direction == "IN":
+                total_in += amt
+                in_count += cnt
+            else:
+                total_out += amt
+                out_count += cnt
+        elif ym == prev_month:
+            if direction == "IN":
+                prev_in += amt
+            else:
+                prev_out += amt
+
+    net_cashflow = total_in - total_out
+    savings_rate_pct = round((net_cashflow / total_in) * 100.0, 1) if total_in > 0 else None
+    has_admin_fee = any(
+        str(c.get("category") or "").strip().lower() == "admin fee" for c in out_by_category
+    )
+
+    return {
+        "target_month": target_month,
+        "month_label": month_label,
+        "prev_month": prev_month,
+        "prev_month_label": prev_month_label,
+        "total_tx": in_count + out_count,
+        "total_in_idr": total_in,
+        "in_count": in_count,
+        "total_out_idr": total_out,
+        "out_count": out_count,
+        "net_cashflow_idr": net_cashflow,
+        "savings_rate_pct": savings_rate_pct,
+        "prev_in_idr": prev_in,
+        "prev_out_idr": prev_out,
+        "prev_net_idr": prev_in - prev_out,
+        "has_admin_fee": has_admin_fee,
+        "out_by_category": out_by_category,
+        "in_by_source": in_by_source,
+        "by_country_currency": by_country_currency,
+        "top_merchants": top_merchants,
+        "source_channels": source_channels,
     }
 
 

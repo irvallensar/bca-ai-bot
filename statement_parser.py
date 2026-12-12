@@ -66,39 +66,51 @@ def detect_statement_mime_type(file_bytes: bytes, mime_type: str = "", filename:
 
 
 def build_statement_extraction_prompt() -> str:
-    today_wib = datetime.now(WIB_TZ).strftime("%Y-%m-%d")
+    now_wib = datetime.now(WIB_TZ)
+    today_wib = now_wib.strftime("%Y-%m-%d")
+    now_time_wib = now_wib.strftime("%H:%M:%S")
     return f"""
-You are a precision financial parser for Bank Central Asia (BCA / myBCA / BCA mobile) e-Statement PDFs, Mutasi Rekening screens, and transaction/notification screenshots.
-Current local date (WIB): {today_wib}
+You are a precision financial parser for Bank Central Asia (BCA / myBCA / BCA mobile) documents and notifications, including:
+- myBCA e-Statement PDFs
+- myBCA Mutasi Rekening / Uang Masuk / Uang Keluar screens
+- iPhone/Android Lock Screen or Notification Center push notification banners from myBCA
+- myBCA in-app Notification Inbox ("Notifikasi" / "Notifikasi Transaksi") screenshots
+- Transaction / transfer / QRIS / top-up receipt screenshots
 
-Extract ALL individual transactions from the attached document/image into a JSON array of objects.
+Current local date & time (WIB / GMT+7): {today_wib} {now_time_wib}
+
+Extract ALL individual financial transactions from the attached document or screenshot into a JSON array of objects.
+Ignore non-transaction notifications (such as OTP codes, login alerts, promos, or maintenance notices) and ignore summary totals (Saldo Awal, Saldo Akhir, Total Uang Masuk/Keluar).
 
 Important rules:
-1. Direction ('IN' vs 'OUT'):
-   - Rows or notifications marked 'CR' (Credit), 'Uang Masuk', 'Dana Masuk', 'Kredit', '+' (green/incoming amount), or incoming transfers into the user's account (e.g. BI-FAST CR, TRSF E-BANKING CR, SWITCHING CR, BUNGA, salary/incoming payout) MUST have `direction: "IN"` and `category: "Income / Earning"`.
-   - Rows marked 'DB' (Debit), 'Uang Keluar', 'Debit', '-', or outgoing payments (e.g. QRIS, TRSF E-BANKING DB, KARTU DEBIT, BIAYA ADM, PAJAK BUNGA, TARIK TUNAI) have `direction: "OUT"`.
-   - Do NOT extract summary header/footer balances (e.g. 'Saldo Awal', 'Saldo Akhir', 'Total Uang Masuk', 'Total Mutasi Kredit/Debet'); only extract actual transaction items.
+1. Direction ('IN' vs 'OUT') & Coverage (Transfers, Money-In, Money-Out, Top-Ups):
+   - Money-In (`direction: "IN"`, `category: "Income / Earning"`): rows or myBCA notifications showing 'CR', 'Uang Masuk', 'Dana Masuk', 'Transfer Masuk', 'BI-FAST Masuk', 'Kredit', 'Berhasil menerima transfer', '+' (green incoming amount), refunds, interest ('BUNGA'), or incoming salary/transfers into the user's account.
+   - Money-Out (`direction: "OUT"`): rows or myBCA notifications showing 'DB', 'Uang Keluar', 'Dana Keluar', 'Transfer Keluar', 'Transfer Berhasil ke ...', 'BI-FAST ke ...', 'Pembayaran QRIS', 'Virtual Account', 'Kartu Debit', 'Tarik Tunai', 'Top Up' / 'Isi Ulang' (Flazz, GoPay, OVO, DANA, ShopeePay, LinkAja, Sakuku, e-Wallet, Pulsa/Paket Data), or 'BIAYA ADM'.
+   - For Top-Ups (Flazz, GoPay, OVO, DANA, ShopeePay, e-Wallet, Pulsa), set `tx_type` to `"Top-Up"` (e.g., `"Flazz Top-Up"`, `"GoPay Top-Up"`, `"E-Wallet Top-Up"`).
+   - For Transfers, set `tx_type` to `"Incoming Transfer"` (for `IN`) or `"Outgoing Transfer"` (for `OUT`).
 2. Currency & Amounts:
-   - For overseas debit/ATM transactions on e-Statements, BCA lists the exact IDR amount debited from the account and often includes the original currency (e.g. JPY) in the description. Extract `amount_idr` as the exact IDR amount debited, and if JPY/foreign currency is shown, fill `currency` and `amount_original` too (otherwise set `currency: "IDR"` and `amount_original` equal to `amount_idr`).
+   - Indonesian amounts often use dot-thousands and comma-decimals (e.g. `Rp 1.250.000,00` = `1250000.0`).
+   - For overseas debit/ATM transactions, extract `amount_idr` as the exact IDR debited if shown, and fill `currency` and `amount_original` (e.g. `JPY`, `720.0`). If only a foreign currency is shown, convert to `amount_idr` only if shown; otherwise leave `amount_idr` as the best numeric estimate or same as `amount_original` with the correct `currency` code.
 3. Categories:
    - Choose `category` strictly from this list:
      {json.dumps(MYBCA_CATEGORIES)}
-4. Dates:
+4. Dates & Relative Timestamps (especially on iOS/Android notification banners):
    - Format `tx_date` as "YYYY-MM-DD HH:MM:SS" (if only the date is shown, use "YYYY-MM-DD 12:00:00").
-   - If the screenshot uses relative dates like 'Hari ini'/'Today', use `{today_wib}`. If a month/day is shown without a year (e.g. '16 Nov'), infer the year from the statement header or `{today_wib[:4]}`.
+   - Resolve relative notification labels against {today_wib} {now_time_wib} WIB: e.g. `now` / `baru saja` / `2m ago` / `1h ago` / `Hari ini` / `Today` -> `{today_wib}` (compute approximate clock time when minutes/hours ago is visible); `Kemarin` / `Yesterday` -> previous calendar day.
+   - If a month/day is shown without a year (e.g. '16 Nov'), infer the year from the statement header or `{today_wib[:4]}`.
 
 Return ONLY a valid JSON array where each element has:
 {{
   "tx_date": "YYYY-MM-DD HH:MM:SS",
   "direction": "IN" or "OUT",
-  "tx_type": "e.g. Incoming Transfer, QRIS Payment, Overseas Debit, Admin Fee, etc.",
-  "merchant_or_party": "Clean sender/counterparty or merchant name",
+  "tx_type": "e.g. Incoming Transfer, Outgoing Transfer, QRIS Payment, Flazz Top-Up, E-Wallet Top-Up, Overseas Debit, Admin Fee",
+  "merchant_or_party": "Clean sender/counterparty, e-wallet/top-up target, or merchant name",
   "country": "INDONESIA or JAPAN or OVERSEAS",
   "category": "One of the allowed myBCA categories",
   "currency": "IDR or JPY or USD etc.",
   "amount_original": 45000.0,
   "amount_idr": 45000.0,
-  "remarks": "Any extra details or description from the row"
+  "remarks": "Any extra details or description from the row/notification"
 }}
 """
 
