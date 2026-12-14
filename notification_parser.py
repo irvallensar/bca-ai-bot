@@ -10,6 +10,7 @@ from ai_agent import (
     _get_genai_client,
     _is_retryable_model_error,
     _model_candidates,
+    _record_model_failure,
     _record_working_model,
     build_thinking_config,
 )
@@ -422,6 +423,7 @@ Return ONLY a valid JSON array where each element has:
             break
         except Exception as e:
             if _is_retryable_model_error(e):
+                _record_model_failure(model_name, e)
                 continue
             raise
 

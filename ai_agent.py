@@ -34,6 +34,8 @@ _SNAPSHOT_CACHE: Optional[Tuple[Tuple[Any, ...], str]] = None
 _CLIENT_CACHE: Dict[Tuple[int, str, int], Any] = {}
 _LAST_WORKING_MODEL: Optional[str] = None
 _LAST_WORKING_TS: float = 0.0
+_MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
+_ROUND_ROBIN_COUNTER: int = 0
 
 
 def execute_sql_query(sql_query: str) -> str:
@@ -201,6 +203,22 @@ def _record_working_model(model_name: str) -> None:
     global _LAST_WORKING_MODEL, _LAST_WORKING_TS
     _LAST_WORKING_MODEL = model_name
     _LAST_WORKING_TS = time.monotonic()
+    _MODEL_COOLDOWN_UNTIL.pop(model_name, None)
+
+
+def _record_model_failure(model_name: str, err: Exception) -> None:
+    """Places rate-limited, overloaded, or retired models on cooldown so traffic spreads to healthy quotas."""
+    msg = str(err).upper()
+    now = time.monotonic()
+    if "404" in msg or "NOT_FOUND" in msg:
+        cooldown_s = 86400.0
+    elif "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        cooldown_s = 90.0
+    elif any(tok in msg for tok in ("503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED", "TIMEOUT", "TIMED OUT", "OVERLOADED")):
+        cooldown_s = 120.0
+    else:
+        cooldown_s = 45.0
+    _MODEL_COOLDOWN_UNTIL[model_name] = now + cooldown_s
 
 
 def build_thinking_config(model_name: str) -> types.ThinkingConfig:
@@ -212,22 +230,38 @@ def build_thinking_config(model_name: str) -> types.ThinkingConfig:
 
 
 def _model_candidates(prefer_model: Optional[str] = None) -> List[str]:
+    """
+    Returns ordered Gemini candidates that:
+    1. Round-robin across healthy fast-tier (`flash-lite`) models to spread free-tier RPM/RPD quotas.
+    2. Deprioritize models currently on cooldown after 429/503/504/404 errors (moved to the end
+       sorted by earliest-expiring cooldown so we never stall on a known-overloaded model).
+    """
+    global _ROUND_ROBIN_COUNTER
     seen = set()
-    ordered = []
+    ordered: List[str] = []
     raw_list = ([prefer_model] if prefer_model else []) + [GEMINI_MODEL] + GEMINI_FALLBACK_MODELS
     for m in raw_list:
         if m and m not in seen:
             seen.add(m)
             ordered.append(m)
-    if (
-        not prefer_model
-        and _LAST_WORKING_MODEL
-        and _LAST_WORKING_MODEL in ordered
-        and (time.monotonic() - _LAST_WORKING_TS) < 900.0
-    ):
-        ordered.remove(_LAST_WORKING_MODEL)
-        ordered.insert(0, _LAST_WORKING_MODEL)
-    return ordered
+
+    now = time.monotonic()
+    healthy = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
+    cooled = sorted(
+        [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now],
+        key=lambda m: _MODEL_COOLDOWN_UNTIL.get(m, 0.0),
+    )
+
+    if not prefer_model and healthy:
+        fast_healthy = [m for m in healthy if "flash-lite" in m.lower()]
+        other_healthy = [m for m in healthy if "flash-lite" not in m.lower()]
+        if len(fast_healthy) > 1:
+            offset = _ROUND_ROBIN_COUNTER % len(fast_healthy)
+            _ROUND_ROBIN_COUNTER += 1
+            fast_healthy = fast_healthy[offset:] + fast_healthy[:offset]
+        healthy = fast_healthy + other_healthy
+
+    return healthy + cooled
 
 
 def _is_retryable_model_error(err: Exception) -> bool:
@@ -310,7 +344,7 @@ def transcribe_audio_with_gemini(
         raise ValueError("Audio recording is empty.")
 
     clean_mime = normalize_audio_mime_type(mime_type, filename=filename)
-    client = _get_genai_client(timeout_ms=18000)
+    client = _get_genai_client(timeout_ms=25000)
     prompt = (
         "Transcribe this spoken audio verbatim in its original language (Indonesian or English), "
         "preserving numbers, currency amounts, dates, and merchant names. "
@@ -341,6 +375,7 @@ def transcribe_audio_with_gemini(
         except Exception as e:
             last_err = e
             if _is_retryable_model_error(e):
+                _record_model_failure(model_name, e)
                 logger.warning("Gemini audio model %s failed (%s); falling back", model_name, type(e).__name__)
                 continue
             raise
@@ -397,7 +432,7 @@ Core Guidelines:
 5. Formatting: Output clean PLAIN TEXT only. Do NOT use Markdown syntax (`**`, `*`, `#`, `###`, `---`, backticks, or Markdown tables). Instead, use clean line breaks, emoji/plain-text section headers, and `•` Unicode bullets for lists, keeping responses under 3,500 characters.
 """
 
-    client = _get_genai_client(timeout_ms=10000)
+    client = _get_genai_client(timeout_ms=25000)
     history = []
     if chat_history:
         for msg in chat_history[-6:]:
@@ -425,6 +460,7 @@ Core Guidelines:
         except Exception as e:
             last_err = e
             if _is_retryable_model_error(e):
+                _record_model_failure(model_name, e)
                 logger.warning("Gemini model %s failed (%s); falling back", model_name, type(e).__name__)
                 continue
             raise
@@ -542,7 +578,7 @@ Formatting rules:
 - Use `•` bullets and short, direct human-readable sentences.
 - Keep this advice section under 1,600 characters.
 """
-        client = _get_genai_client(timeout_ms=15000)
+        client = _get_genai_client(timeout_ms=25000)
         for model_name in _model_candidates():
             try:
                 response = client.models.generate_content(
@@ -564,6 +600,7 @@ Formatting rules:
                     break
             except Exception as e:
                 if _is_retryable_model_error(e):
+                    _record_model_failure(model_name, e)
                     logger.warning("Monthly report model %s failed (%s); falling back", model_name, type(e).__name__)
                     continue
                 logger.warning("Monthly report AI generation error: %s", e)

@@ -9,6 +9,7 @@ from ai_agent import (
     _get_genai_client,
     _is_retryable_model_error,
     _model_candidates,
+    _record_model_failure,
     _record_working_model,
     build_thinking_config,
 )
@@ -185,6 +186,7 @@ def parse_and_ingest_statement_file(file_bytes: bytes, mime_type: str = "applica
         except Exception as e:
             last_err = e
             if _is_retryable_model_error(e):
+                _record_model_failure(model_name, e)
                 continue
             raise
 
