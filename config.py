@@ -26,8 +26,14 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 # Optional secret token for iOS Shortcuts / external HTTP API (`POST /api/ask`).
 # When unset, a dedicated secret is derived from TELEGRAM_BOT_TOKEN (only active if ALLOWED_TELEGRAM_USER_IDS is set).
 SHORTCUT_API_TOKEN = os.getenv("SHORTCUT_API_TOKEN", "").strip()
-# Automatically populated on Render via RENDER_EXTERNAL_URL; enables zero-conflict Telegram webhooks
-WEBHOOK_URL = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL", "")).strip().rstrip("/")
+# Automatically populated on Render (RENDER_EXTERNAL_URL) or Hugging Face Spaces (SPACE_HOST);
+# enables zero-conflict Telegram webhooks without manual URL configuration.
+_HF_SPACE_HOST = os.getenv("SPACE_HOST", "").strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+WEBHOOK_URL = (
+    os.getenv("WEBHOOK_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or (f"https://{_HF_SPACE_HOST}" if _HF_SPACE_HOST else "")
+).strip().rstrip("/")
 # Comma-separated Telegram numeric user IDs allowed to query your private bank data (leave empty to allow any during initial test, then lock down!)
 ALLOWED_TELEGRAM_USER_IDS = [
     int(uid.strip())

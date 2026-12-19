@@ -1,3 +1,13 @@
+---
+title: BCA Financial AI Bot
+emoji: 🏦
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Multimodal Financial Intelligence & Cashflow Agent (`bca-ai-bot`)
 
 A personal multimodal AI financial intelligence pipeline built for **Bank Central Asia (BCA / myBCA)** and **PasporBCA** users. While myBCA tracks static transaction histories, it lacks a conversational AI layer to query multi-currency (`IDR` + `JPY`) cashflow, reconcile silent subscriptions and incoming transfers, or recommend data-grounded spending reductions.
