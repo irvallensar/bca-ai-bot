@@ -3,7 +3,9 @@ title: BCA Financial AI Bot
 emoji: 🏦
 colorFrom: blue
 colorTo: indigo
-sdk: docker
+sdk: gradio
+sdk_version: 5.9.1
+app_file: app.py
 app_port: 7860
 pinned: false
 ---
