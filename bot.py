@@ -28,8 +28,10 @@ from ai_agent import (
 )
 from config import (
     ALLOWED_TELEGRAM_USER_IDS,
+    CRON_SECRET,
     EMAIL_SYNC_INTERVAL_SECONDS,
     GMAIL_APP_PASSWORD,
+    IS_VERCEL,
     SHORTCUT_API_TOKEN,
     TELEGRAM_BOT_TOKEN,
     WEBHOOK_URL,
@@ -470,7 +472,84 @@ telegram_app: Application | None = None
 bg_sync_task: asyncio.Task | None = None
 tg_boot_task: asyncio.Task | None = None
 TELEGRAM_READY = asyncio.Event()
+TELEGRAM_INIT_LOCK = asyncio.Lock()
 PENDING_WEBHOOK_TASKS: Set[asyncio.Task] = set()
+PROCESSED_UPDATE_IDS: List[int] = []
+WEBHOOK_STATE_KEY = "telegram_webhook_url"
+
+
+def _build_telegram_app(webhook_mode: bool) -> Application:
+    """Builds the python-telegram-bot Application with generous timeouts for file downloads."""
+    builder = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .request(
+            HTTPXRequest(
+                connection_pool_size=32,
+                read_timeout=TELEGRAM_HTTP_TIMEOUT,
+                write_timeout=TELEGRAM_HTTP_TIMEOUT,
+                connect_timeout=15.0,
+                pool_timeout=15.0,
+                media_write_timeout=TELEGRAM_HTTP_TIMEOUT,
+            )
+        )
+    )
+    app_instance = builder.updater(None).build() if webhook_mode else builder.build()
+    _register_handlers(app_instance)
+    return app_instance
+
+
+async def _ensure_telegram_initialized() -> Application | None:
+    """Lazily initializes `telegram_app` once per warm serverless or container instance."""
+    global telegram_app
+    if not TELEGRAM_BOT_TOKEN:
+        return None
+    if telegram_app and TELEGRAM_READY.is_set():
+        return telegram_app
+
+    async with TELEGRAM_INIT_LOCK:
+        if telegram_app and TELEGRAM_READY.is_set():
+            return telegram_app
+        if telegram_app is None:
+            telegram_app = _build_telegram_app(webhook_mode=bool(WEBHOOK_URL or IS_VERCEL))
+        if not TELEGRAM_READY.is_set():
+            await telegram_app.initialize()
+            await telegram_app.start()
+            TELEGRAM_READY.set()
+    return telegram_app
+
+
+async def _sync_telegram_webhook_if_needed(force: bool = False) -> Dict[str, object]:
+    """Registers the Telegram webhook URL once per deployment host (tracked in `bot_state`)."""
+    if not TELEGRAM_BOT_TOKEN or not WEBHOOK_URL:
+        return {"synced": False, "reason": "missing TELEGRAM_BOT_TOKEN or WEBHOOK_URL"}
+
+    webhook_target = f"{WEBHOOK_URL}/telegram-webhook"
+    if not force:
+        try:
+            saved = await asyncio.to_thread(get_bot_state, WEBHOOK_STATE_KEY)
+            if saved == webhook_target:
+                return {"synced": False, "url": webhook_target, "already_registered": True}
+        except Exception as e:
+            logger.warning("Could not read webhook state from DB: %s", e)
+
+    app_instance = await _ensure_telegram_initialized()
+    if not app_instance:
+        return {"synced": False, "reason": "telegram app unavailable"}
+
+    await app_instance.bot.set_webhook(
+        url=webhook_target,
+        secret_token=_webhook_secret(),
+        drop_pending_updates=False,
+        read_timeout=20.0,
+        connect_timeout=15.0,
+    )
+    try:
+        await asyncio.to_thread(set_bot_state, WEBHOOK_STATE_KEY, webhook_target)
+    except Exception as e:
+        logger.warning("Could not persist webhook state to DB: %s", e)
+    logger.info("Telegram webhook registered: %s", webhook_target)
+    return {"synced": True, "url": webhook_target}
 
 
 async def _process_webhook_update(update: Update) -> None:
@@ -482,7 +561,7 @@ async def _process_webhook_update(update: Update) -> None:
 
 
 async def _init_telegram_app_resilient(app_instance: Application, webhook_url: str) -> None:
-    """Initializes Telegram in the background with retries so cold starts never block Render wake-up."""
+    """Initializes Telegram in the background with retries so cold starts never block container wake-up."""
     global TELEGRAM_READY
     for attempt in range(1, 6):
         try:
@@ -497,6 +576,10 @@ async def _init_telegram_app_resilient(app_instance: Application, webhook_url: s
                     read_timeout=20.0,
                     connect_timeout=15.0,
                 )
+                try:
+                    await asyncio.to_thread(set_bot_state, WEBHOOK_STATE_KEY, webhook_target)
+                except Exception:
+                    pass
                 logger.info("Telegram bot started in WEBHOOK mode: %s", webhook_target)
             else:
                 await app_instance.bot.delete_webhook(drop_pending_updates=False)
@@ -523,40 +606,23 @@ async def lifespan(app: FastAPI):
     global telegram_app, bg_sync_task, tg_boot_task
     TELEGRAM_READY.clear()
 
-    # Never let a transient Supabase blip abort container startup on Render wake-up.
+    # Never let a transient Supabase blip abort startup.
     try:
         await asyncio.to_thread(init_db)
     except Exception as e:
         logger.warning("Startup init_db warning (will retry on first request): %s", e)
 
-    if TELEGRAM_BOT_TOKEN:
-        # PTB defaults to 5s read/connect timeouts, which are too short for downloading voice/audio/PDF
-        # files from Telegram (especially from a Render free-tier container) and raise `telegram.error.TimedOut`.
-        builder = (
-            Application.builder()
-            .token(TELEGRAM_BOT_TOKEN)
-            .request(
-                HTTPXRequest(
-                    connection_pool_size=32,
-                    read_timeout=TELEGRAM_HTTP_TIMEOUT,
-                    write_timeout=TELEGRAM_HTTP_TIMEOUT,
-                    connect_timeout=15.0,
-                    pool_timeout=15.0,
-                    media_write_timeout=TELEGRAM_HTTP_TIMEOUT,
-                )
-            )
-        )
-        if WEBHOOK_URL:
-            # Webhook mode for Render / cloud hosting: wakes sleeping free-tier containers and avoids polling conflicts
-            telegram_app = builder.updater(None).build()
-        else:
-            telegram_app = builder.build()
-        _register_handlers(telegram_app)
-        tg_boot_task = asyncio.create_task(_init_telegram_app_resilient(telegram_app, WEBHOOK_URL))
+    if IS_VERCEL:
+        # On Vercel serverless (Fluid Compute), Telegram initializes lazily per warm instance and
+        # Gmail polling + monthly reports run via `/api/cron-sync` (UptimeRobot or Vercel Cron).
+        logger.info("Running in Vercel serverless mode (WEBHOOK_URL=%s)", WEBHOOK_URL or "<unset>")
     else:
-        logger.warning("TELEGRAM_BOT_TOKEN not set yet. Running web server only.")
-
-    bg_sync_task = asyncio.create_task(periodic_gmail_sync_task())
+        if TELEGRAM_BOT_TOKEN:
+            telegram_app = _build_telegram_app(webhook_mode=bool(WEBHOOK_URL))
+            tg_boot_task = asyncio.create_task(_init_telegram_app_resilient(telegram_app, WEBHOOK_URL))
+        else:
+            logger.warning("TELEGRAM_BOT_TOKEN not set yet. Running web server only.")
+        bg_sync_task = asyncio.create_task(periodic_gmail_sync_task())
 
     yield
 
@@ -586,8 +652,8 @@ app = FastAPI(title="myBCA & PasporBCA Financial AI Bot", lifespan=lifespan)
 
 @app.post("/telegram-webhook")
 async def telegram_webhook(request: Request):
-    """Receives Telegram webhook POSTs cleanly and dispatches processing in the background."""
-    if not telegram_app:
+    """Receives Telegram webhook POSTs cleanly (awaits inline on Vercel serverless, background on containers)."""
+    if not TELEGRAM_BOT_TOKEN:
         raise HTTPException(status_code=503, detail="Telegram bot is not configured.")
     expected_secret = _webhook_secret()
     if expected_secret:
@@ -595,18 +661,37 @@ async def telegram_webhook(request: Request):
         if not hmac.compare_digest(header_secret, expected_secret):
             raise HTTPException(status_code=403, detail="Invalid webhook secret.")
 
-    if not TELEGRAM_READY.is_set():
-        try:
-            await asyncio.wait_for(TELEGRAM_READY.wait(), timeout=15.0)
-        except asyncio.TimeoutError:
-            raise HTTPException(status_code=503, detail="Telegram bot is still initializing.")
+    if IS_VERCEL:
+        app_instance = await _ensure_telegram_initialized()
+        if not app_instance:
+            raise HTTPException(status_code=503, detail="Telegram bot could not initialize.")
+    else:
+        if not telegram_app:
+            raise HTTPException(status_code=503, detail="Telegram bot is not configured.")
+        if not TELEGRAM_READY.is_set():
+            try:
+                await asyncio.wait_for(TELEGRAM_READY.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                raise HTTPException(status_code=503, detail="Telegram bot is still initializing.")
 
     payload = await request.json()
     update = Update.de_json(payload, telegram_app.bot)
     if update is not None:
-        task = asyncio.create_task(_process_webhook_update(update))
-        PENDING_WEBHOOK_TASKS.add(task)
-        task.add_done_callback(PENDING_WEBHOOK_TASKS.discard)
+        uid = getattr(update, "update_id", None)
+        if uid is not None:
+            if uid in PROCESSED_UPDATE_IDS:
+                return {"ok": True, "duplicate": True}
+            PROCESSED_UPDATE_IDS.append(uid)
+            if len(PROCESSED_UPDATE_IDS) > 200:
+                del PROCESSED_UPDATE_IDS[:-200]
+
+        if IS_VERCEL:
+            # Serverless freezes immediately after returning, so process the update before responding.
+            await _process_webhook_update(update)
+        else:
+            task = asyncio.create_task(_process_webhook_update(update))
+            PENDING_WEBHOOK_TASKS.add(task)
+            task.add_done_callback(PENDING_WEBHOOK_TASKS.discard)
     return {"ok": True}
 
 
@@ -614,7 +699,82 @@ def _extract_bearer_token(request: Request) -> str:
     auth_header = request.headers.get("Authorization", "").strip()
     if auth_header.lower().startswith("bearer "):
         return auth_header[7:].strip()
-    return auth_header or request.headers.get("X-Api-Key", "").strip()
+    return (
+        auth_header
+        or request.headers.get("X-Api-Key", "").strip()
+        or request.query_params.get("token", "").strip()
+    )
+
+
+def _authorize_cron_or_api(request: Request) -> None:
+    expected_tokens = [t for t in (_shortcut_api_token(), CRON_SECRET) if t]
+    if not expected_tokens:
+        raise HTTPException(
+            status_code=503,
+            detail="Endpoint is disabled until SHORTCUT_API_TOKEN, CRON_SECRET, or ALLOWED_TELEGRAM_USER_IDS is configured.",
+        )
+    provided = _extract_bearer_token(request)
+    if not provided or not any(hmac.compare_digest(provided, tok) for tok in expected_tokens):
+        raise HTTPException(status_code=401, detail="Invalid or missing API/cron token.")
+
+
+@app.api_route("/api/setup-webhook", methods=["GET", "POST"])
+async def api_setup_webhook(request: Request):
+    """Registers the Telegram webhook to this deployment's URL (useful right after a Vercel deploy)."""
+    _authorize_cron_or_api(request)
+    try:
+        res = await _sync_telegram_webhook_if_needed(force=True)
+        return {"ok": True, **res}
+    except Exception as e:
+        logger.exception("Webhook setup error")
+        return {"ok": False, "error": str(e)}
+
+
+@app.api_route("/api/cron-sync", methods=["GET", "POST"])
+async def api_cron_sync(request: Request):
+    """
+    Serverless cron endpoint (ping every 10-15 min via UptimeRobot or Vercel Cron):
+    1. Ensures Telegram webhook points to this host (once per deployment URL).
+    2. Runs header-prefiltered Gmail IMAP sync (last 50 messages per sender, or full if `?full=1`).
+    3. Sends the 1st-of-month AI cashflow report at >= 09:00 WIB (idempotent via `bot_state`).
+    """
+    _authorize_cron_or_api(request)
+    await asyncio.to_thread(init_db)
+
+    webhook_info: Dict[str, object] = {"synced": False}
+    if TELEGRAM_BOT_TOKEN and WEBHOOK_URL:
+        try:
+            webhook_info = await _sync_telegram_webhook_if_needed(force=False)
+        except Exception as e:
+            logger.warning("Cron webhook sync warning: %s", e)
+            webhook_info = {"synced": False, "error": str(e)}
+
+    gmail_stats: Dict[str, object] = {"skipped": True, "reason": "GMAIL_APP_PASSWORD not set"}
+    if GMAIL_APP_PASSWORD:
+        full_sync = request.query_params.get("full", "").strip().lower() in ("1", "true", "yes")
+        limit = None if full_sync else 50
+        try:
+            async with SYNC_LOCK:
+                gmail_stats = await asyncio.to_thread(sync_from_gmail_imap, limit)
+        except Exception as e:
+            logger.warning("Cron Gmail sync warning: %s", e)
+            gmail_stats = {"ok": False, "error": str(e)}
+
+    monthly_sent = False
+    if TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_IDS:
+        try:
+            await _ensure_telegram_initialized()
+            monthly_sent = await maybe_send_monthly_cashflow_report()
+        except Exception as e:
+            logger.warning("Cron monthly report check warning: %s", e)
+
+    return {
+        "ok": True,
+        "runtime": "vercel" if IS_VERCEL else "container",
+        "webhook": webhook_info,
+        "gmail_sync": gmail_stats,
+        "monthly_report_sent": monthly_sent,
+    }
 
 
 def _format_notification_reply(result: Dict[str, object]) -> str:
@@ -639,9 +799,11 @@ def _format_notification_reply(result: Dict[str, object]) -> str:
 async def _handle_notification_ingest(text: str, title: str = "") -> Dict[str, object]:
     result = await asyncio.to_thread(parse_and_ingest_mybca_notification, text, title)
     answer = _format_notification_reply(result)
-    if result.get("inserted", 0) > 0 and telegram_app and TELEGRAM_READY.is_set() and ALLOWED_TELEGRAM_USER_IDS:
+    if result.get("inserted", 0) > 0 and TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_IDS:
         try:
-            await telegram_app.bot.send_message(chat_id=ALLOWED_TELEGRAM_USER_IDS[0], text=answer)
+            tg = await _ensure_telegram_initialized() if IS_VERCEL else (telegram_app if TELEGRAM_READY.is_set() else None)
+            if tg:
+                await tg.bot.send_message(chat_id=ALLOWED_TELEGRAM_USER_IDS[0], text=answer)
         except Exception as notify_err:
             logger.warning("Optional Telegram notification confirmation skipped: %s", notify_err)
     return {
@@ -749,13 +911,15 @@ async def api_ask(request: Request):
             try:
                 result = await asyncio.to_thread(parse_and_ingest_statement_file, raw_bytes, doc_or_img_mime)
                 answer = format_statement_sync_summary(result, markdown=False)
-                if telegram_app and ALLOWED_TELEGRAM_USER_IDS:
+                if TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_IDS:
                     try:
-                        await telegram_app.bot.send_message(
-                            chat_id=ALLOWED_TELEGRAM_USER_IDS[0],
-                            text=f"📱 *Synced via iPhone Shortcut*\n\n{format_statement_sync_summary(result, markdown=True)}",
-                            parse_mode="Markdown",
-                        )
+                        tg = await _ensure_telegram_initialized() if IS_VERCEL else (telegram_app if TELEGRAM_READY.is_set() else None)
+                        if tg:
+                            await tg.bot.send_message(
+                                chat_id=ALLOWED_TELEGRAM_USER_IDS[0],
+                                text=f"📱 *Synced via iPhone Shortcut*\n\n{format_statement_sync_summary(result, markdown=True)}",
+                                parse_mode="Markdown",
+                            )
                     except Exception as notify_err:
                         logger.warning("Optional Telegram shortcut notification skipped: %s", notify_err)
                 return {"ok": True, "action": "ingest", "result": result, "answer": answer}

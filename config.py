@@ -26,14 +26,28 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 # Optional secret token for iOS Shortcuts / external HTTP API (`POST /api/ask`).
 # When unset, a dedicated secret is derived from TELEGRAM_BOT_TOKEN (only active if ALLOWED_TELEGRAM_USER_IDS is set).
 SHORTCUT_API_TOKEN = os.getenv("SHORTCUT_API_TOKEN", "").strip()
-# Automatically populated on Render (RENDER_EXTERNAL_URL) or Hugging Face Spaces (SPACE_HOST);
-# enables zero-conflict Telegram webhooks without manual URL configuration.
-_HF_SPACE_HOST = os.getenv("SPACE_HOST", "").strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+# Deployment runtime detection
+IS_VERCEL = bool(os.getenv("VERCEL", "").strip())
+CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
+
+# Automatically populated on Render (RENDER_EXTERNAL_URL), Vercel (VERCEL_PROJECT_PRODUCTION_URL / VERCEL_URL),
+# or Hugging Face Spaces (SPACE_HOST); enables zero-conflict Telegram webhooks without manual URL config.
+def _normalize_host_url(raw: str) -> str:
+    clean = (raw or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    if clean.startswith(("https://", "http://")):
+        return clean
+    return f"https://{clean}"
+
+
 WEBHOOK_URL = (
-    os.getenv("WEBHOOK_URL")
-    or os.getenv("RENDER_EXTERNAL_URL")
-    or (f"https://{_HF_SPACE_HOST}" if _HF_SPACE_HOST else "")
-).strip().rstrip("/")
+    _normalize_host_url(os.getenv("WEBHOOK_URL", ""))
+    or _normalize_host_url(os.getenv("RENDER_EXTERNAL_URL", ""))
+    or _normalize_host_url(os.getenv("VERCEL_PROJECT_PRODUCTION_URL", ""))
+    or _normalize_host_url(os.getenv("VERCEL_URL", ""))
+    or _normalize_host_url(os.getenv("SPACE_HOST", ""))
+)
 # Comma-separated Telegram numeric user IDs allowed to query your private bank data (leave empty to allow any during initial test, then lock down!)
 ALLOWED_TELEGRAM_USER_IDS = [
     int(uid.strip())
